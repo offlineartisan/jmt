@@ -317,6 +317,18 @@ impl<'a> NibbleIterator<'a> {
     /// Cut and return the range of the underlying `nibble_path` that this iterator is iterating
     /// over as a new `NibblePath`
     pub fn get_nibble_path(&self) -> NibblePath {
+        if self.start == 0 {
+            let num_nibbles = self.pos.end;
+            let num_bytes = (num_nibbles + 1) / 2;
+            let mut bytes = self.nibble_path.bytes()[..num_bytes].to_vec();
+            if num_nibbles % 2 == 1 {
+                if let Some(last) = bytes.last_mut() {
+                    *last &= 0xf0;
+                }
+                return NibblePath::new_odd(bytes);
+            }
+            return NibblePath::new(bytes);
+        }
         self.visited_nibbles()
             .chain(self.remaining_nibbles())
             .collect()

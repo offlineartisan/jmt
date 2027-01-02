@@ -316,10 +316,10 @@ pub struct InternalNode {
 
 impl SparseMerkleInternalNode {
     fn from<H: SimpleHasher>(internal_node: InternalNode) -> Self {
-        let bitmaps = internal_node.generate_bitmaps();
+        let (exist, leaf) = internal_node.generate_bitmaps_fast();
         SparseMerkleInternalNode::new(
-            internal_node.merkle_hash::<H>(0, 8, bitmaps),
-            internal_node.merkle_hash::<H>(8, 8, bitmaps),
+            internal_node.merkle_hash_range::<H>(0, 8, exist, leaf),
+            internal_node.merkle_hash_range::<H>(8, 8, exist, leaf),
         )
     }
 }
@@ -448,11 +448,198 @@ impl InternalNode {
     }
 
     pub fn hash<H: SimpleHasher>(&self) -> [u8; 32] {
-        self.merkle_hash::<H>(
-            0,  /* start index */
-            16, /* the number of leaves in the subtree of which we want the hash of root */
-            self.generate_bitmaps(),
-        )
+        let (exist, leaf) = self.generate_bitmaps_fast();
+        self.merkle_hash_bottom_up::<H>(0, 16, exist, leaf)
+    }
+
+    #[inline]
+    fn generate_bitmaps_fast(&self) -> (u16, u16) {
+        let mut existence_bitmap = 0u16;
+        let mut leaf_bitmap = 0u16;
+        for (i, slot) in self.children.children.iter().enumerate() {
+            if let Some(child) = slot {
+                let bit = 1u16 << i;
+                existence_bitmap |= bit;
+                if child.is_leaf() {
+                    leaf_bitmap |= bit;
+                }
+            }
+        }
+        (existence_bitmap, leaf_bitmap)
+    }
+
+    fn merkle_hash_bottom_up<H: SimpleHasher>(
+        &self,
+        start: u8,
+        width: u8,
+        existence_bitmap: u16,
+        leaf_bitmap: u16,
+    ) -> [u8; 32] {
+        let mask = (((1u32 << width) - 1) << start) as u16;
+        let mut exist = (existence_bitmap & mask) >> start;
+        let mut leaf = (leaf_bitmap & mask) >> start;
+        if exist == 0 {
+            return SPARSE_MERKLE_PLACEHOLDER_HASH;
+        }
+        let children = &self.children.children;
+        let levels = width.trailing_zeros();
+
+        // Single-child subtree: either return the leaf hash directly or hash upward with
+        // placeholders along the single child's path.
+        let without_low = exist & (exist - 1);
+        if without_low == 0 {
+            let rel = exist.trailing_zeros();
+            let mut h = children[start as usize + rel as usize]
+                .as_ref()
+                .unwrap()
+                .hash;
+            if width == 1 || leaf != 0 {
+                return h;
+            }
+            for bit in 0..levels {
+                if ((rel >> bit) & 1) == 0 {
+                    h = SparseMerkleInternalNode::hash_children::<H>(
+                        &h,
+                        &SPARSE_MERKLE_PLACEHOLDER_HASH,
+                    );
+                } else {
+                    h = SparseMerkleInternalNode::hash_children::<H>(
+                        &SPARSE_MERKLE_PLACEHOLDER_HASH,
+                        &h,
+                    );
+                }
+            }
+            return h;
+        }
+
+        // Two-leaf subtree fast path: hash the two leaves at their lowest common ancestor bit
+        // and fold upward with placeholders without initializing the 8-slot scratch buffer.
+        if (without_low & (without_low - 1)) == 0 && leaf == exist {
+            let i0 = exist.trailing_zeros();
+            let i1 = without_low.trailing_zeros();
+            let h0 = &children[start as usize + i0 as usize]
+                .as_ref()
+                .unwrap()
+                .hash;
+            let h1 = &children[start as usize + i1 as usize]
+                .as_ref()
+                .unwrap()
+                .hash;
+            let mut h = SparseMerkleInternalNode::hash_children::<H>(h0, h1);
+            let meet = u32::BITS - (i0 ^ i1).leading_zeros();
+            for bit in meet..levels {
+                if ((i0 >> bit) & 1) == 0 {
+                    h = SparseMerkleInternalNode::hash_children::<H>(
+                        &h,
+                        &SPARSE_MERKLE_PLACEHOLDER_HASH,
+                    );
+                } else {
+                    h = SparseMerkleInternalNode::hash_children::<H>(
+                        &SPARSE_MERKLE_PLACEHOLDER_HASH,
+                        &h,
+                    );
+                }
+            }
+            return h;
+        }
+
+        let mut buf = [[0u8; 32]; 8];
+        let mut next_exist = 0u16;
+        let mut next_leaf = 0u16;
+
+        // Level 0: read active child pairs directly from `children[start..start + width]`.
+        let mut active_pairs = (exist | (exist >> 1)) & 0x5555;
+        while active_pairs != 0 {
+            let tz = active_pairs.trailing_zeros() as usize;
+            active_pairs &= active_pairs - 1;
+            let i = tz >> 1;
+            let pair = (exist >> tz) & 3;
+            let bit = 1u16 << i;
+            next_exist |= bit;
+            let base = start as usize + tz;
+            match pair {
+                1 => {
+                    let c = children[base].as_ref().unwrap();
+                    if ((leaf >> tz) & 1) != 0 {
+                        buf[i] = c.hash;
+                        next_leaf |= bit;
+                    } else {
+                        buf[i] = SparseMerkleInternalNode::hash_children::<H>(
+                            &c.hash,
+                            &SPARSE_MERKLE_PLACEHOLDER_HASH,
+                        );
+                    }
+                }
+                2 => {
+                    let c = children[base + 1].as_ref().unwrap();
+                    if ((leaf >> (tz + 1)) & 1) != 0 {
+                        buf[i] = c.hash;
+                        next_leaf |= bit;
+                    } else {
+                        buf[i] = SparseMerkleInternalNode::hash_children::<H>(
+                            &SPARSE_MERKLE_PLACEHOLDER_HASH,
+                            &c.hash,
+                        );
+                    }
+                }
+                _ => {
+                    let l = &children[base].as_ref().unwrap().hash;
+                    let r = &children[base + 1].as_ref().unwrap().hash;
+                    buf[i] = SparseMerkleInternalNode::hash_children::<H>(l, r);
+                }
+            }
+        }
+
+        exist = next_exist;
+        leaf = next_leaf;
+        let mut cur_width = width >> 1;
+
+        // Upper levels: fold active pairs in-place until `cur_width == 1`.
+        while cur_width > 1 {
+            cur_width >>= 1;
+            next_exist = 0;
+            next_leaf = 0;
+            let mut active_pairs = (exist | (exist >> 1)) & 0x5555;
+            while active_pairs != 0 {
+                let tz = active_pairs.trailing_zeros() as usize;
+                active_pairs &= active_pairs - 1;
+                let j = tz >> 1;
+                let pair = (exist >> tz) & 3;
+                let bit = 1u16 << j;
+                next_exist |= bit;
+                match pair {
+                    1 => {
+                        if ((leaf >> tz) & 1) != 0 {
+                            buf[j] = buf[tz];
+                            next_leaf |= bit;
+                        } else {
+                            buf[j] = SparseMerkleInternalNode::hash_children::<H>(
+                                &buf[tz],
+                                &SPARSE_MERKLE_PLACEHOLDER_HASH,
+                            );
+                        }
+                    }
+                    2 => {
+                        if ((leaf >> (tz + 1)) & 1) != 0 {
+                            buf[j] = buf[tz + 1];
+                            next_leaf |= bit;
+                        } else {
+                            buf[j] = SparseMerkleInternalNode::hash_children::<H>(
+                                &SPARSE_MERKLE_PLACEHOLDER_HASH,
+                                &buf[tz + 1],
+                            );
+                        }
+                    }
+                    _ => {
+                        buf[j] =
+                            SparseMerkleInternalNode::hash_children::<H>(&buf[tz], &buf[tz + 1]);
+                    }
+                }
+            }
+            exist = next_exist;
+            leaf = next_leaf;
+        }
+        buf[0]
     }
 
     pub fn children_sorted(&self) -> impl Iterator<Item = (Nibble, &Child)> {
@@ -550,58 +737,27 @@ impl InternalNode {
                 Node::Null => unreachable!("Impossible to get a null node at this location"),
             }
         } else {
-            let left_child = self.merkle_hash::<H>(
-                start,
-                width / 2,
-                (range_existence_bitmap, range_leaf_bitmap),
-            );
-            let right_child = self.merkle_hash::<H>(
-                start + width / 2,
-                width / 2,
-                (range_existence_bitmap, range_leaf_bitmap),
+            let half = width / 2;
+            let left_child =
+                self.merkle_hash_range::<H>(start, half, range_existence_bitmap, range_leaf_bitmap);
+            let right_child = self.merkle_hash_range::<H>(
+                start + half,
+                half,
+                range_existence_bitmap,
+                range_leaf_bitmap,
             );
             SparseMerkleNode::Internal(SparseMerkleInternalNode::new(left_child, right_child))
         }
     }
 
-    fn merkle_hash<H: SimpleHasher>(
+    fn merkle_hash_range<H: SimpleHasher>(
         &self,
         start: u8,
         width: u8,
-        (existence_bitmap, leaf_bitmap): (u16, u16),
+        existence_bitmap: u16,
+        leaf_bitmap: u16,
     ) -> [u8; 32] {
-        // Given a bit [start, 1 << nibble_height], return the value of that range.
-        let (range_existence_bitmap, range_leaf_bitmap) =
-            Self::range_bitmaps(start, width, (existence_bitmap, leaf_bitmap));
-        if range_existence_bitmap == 0 {
-            // No child under this subtree
-            SPARSE_MERKLE_PLACEHOLDER_HASH
-        } else if has_only_child(width, range_existence_bitmap, range_leaf_bitmap) {
-            // Only 1 leaf child under this subtree or reach the lowest level
-            let only_child_index = Nibble::from(range_existence_bitmap.trailing_zeros() as u8);
-            self.child(only_child_index)
-                .with_context(|| {
-                    format!(
-                        "Corrupted internal node: existence_bitmap indicates \
-                         the existence of a non-exist child at index {:x}",
-                        only_child_index
-                    )
-                })
-                .unwrap()
-                .hash
-        } else {
-            let left_child = self.merkle_hash::<H>(
-                start,
-                width / 2,
-                (range_existence_bitmap, range_leaf_bitmap),
-            );
-            let right_child = self.merkle_hash::<H>(
-                start + width / 2,
-                width / 2,
-                (range_existence_bitmap, range_leaf_bitmap),
-            );
-            SparseMerkleInternalNode::new(left_child, right_child).hash::<H>()
-        }
+        self.merkle_hash_bottom_up::<H>(start, width, existence_bitmap, leaf_bitmap)
     }
 
     /// Gets the child without its corresponding siblings (like using

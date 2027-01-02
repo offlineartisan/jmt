@@ -1,10 +1,10 @@
 use crate::storage::Node::Leaf;
 use crate::SPARSE_MERKLE_PLACEHOLDER_HASH;
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::vec::Vec;
 use alloc::{format, vec};
 use anyhow::{bail, ensure, format_err, Context, Result};
+use core::cmp::Ordering;
 use core::marker::PhantomData;
-use core::{cmp::Ordering, convert::TryInto};
 #[cfg(not(feature = "std"))]
 use hashbrown::HashMap;
 #[cfg(feature = "std")]
@@ -74,6 +74,29 @@ where
         }
     }
 
+    /// Sorts and deduplicates an insert-only write set by `KeyHash` (preserving last-write-wins
+    /// semantics for duplicate keys), records values into `tree_cache`, and returns the sorted
+    /// `(KeyHash, ValueHash)` slice for batch insertion.
+    fn prepare_sorted_inserts(
+        mut inserts: Vec<(KeyHash, OwnedValue)>,
+        version: Version,
+        tree_cache: &mut TreeCache<R>,
+    ) -> Vec<(KeyHash, ValueHash)> {
+        inserts.sort_by_key(|(key, _)| *key);
+        let mut deduped = Vec::with_capacity(inserts.len());
+        let mut iter = inserts.into_iter().peekable();
+        while let Some((key, value)) = iter.next() {
+            // Keep only the last value for duplicate keys to match sequential put_value semantics.
+            if iter.peek().map_or(false, |(next_key, _)| *next_key == key) {
+                continue;
+            }
+            let value_hash = ValueHash::with::<H>(value.as_slice());
+            tree_cache.put_value(version, key, Some(value));
+            deduped.push((key, value_hash));
+        }
+        deduped
+    }
+
     /// The batch version of `put_value_sets`.
     pub fn batch_put_value_sets(
         &self,
@@ -95,24 +118,17 @@ where
                 "Transactions that output empty write set should not be included.",
             );
             let version = first_version + idx as u64;
-            let deduped_and_sorted_kvs = value_set
-                .into_iter()
-                .collect::<BTreeMap<_, _>>()
-                .into_iter()
-                .map(|(key, value)| {
-                    let value_hash = ValueHash::with::<H>(value.as_slice());
-                    tree_cache.put_value(version, key, Some(value));
-                    (key, value_hash)
-                })
-                .collect::<Vec<_>>();
+            let deduped_and_sorted_kvs =
+                Self::prepare_sorted_inserts(value_set, version, &mut tree_cache);
             let root_node_key = tree_cache.get_root_node_key().clone();
-            let (new_root_node_key, _) = self.batch_insert_at(
+            let (new_root_node_key, _, _) = self.batch_insert_at(
                 root_node_key,
                 version,
                 deduped_and_sorted_kvs.as_slice(),
                 0,
                 &hash_set,
                 &mut tree_cache,
+                false,
             )?;
             tree_cache.set_root_node_key(new_root_node_key);
 
@@ -123,6 +139,7 @@ where
         Ok(tree_cache.into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn batch_insert_at(
         &self,
         mut node_key: NodeKey,
@@ -131,10 +148,19 @@ where
         depth: usize,
         hash_cache: &Option<&HashMap<NibblePath, [u8; 32]>>,
         tree_cache: &mut TreeCache<R>,
-    ) -> Result<(NodeKey, Node)> {
+        allow_missing_root: bool,
+    ) -> Result<(NodeKey, [u8; 32], NodeType)> {
         assert!(!kvs.is_empty());
 
-        let node = tree_cache.get_node(&node_key)?;
+        let (node, node_already_exists) = if allow_missing_root {
+            tree_cache
+                .get_node_option(&node_key)?
+                .map(|node| (node, true))
+                .unwrap_or((Node::Null, false))
+        } else {
+            (tree_cache.get_node(&node_key)?, true)
+        };
+
         Ok(match node {
             Node::Internal(internal_node) => {
                 // We always delete the existing internal node here because it will not be referenced anyway
@@ -142,7 +168,9 @@ where
                 tree_cache.delete_node(&node_key, false /* is_leaf */);
 
                 // Reuse the current `InternalNode` in memory to create a new internal node.
-                let mut children: Children = internal_node.clone().into();
+                // `NibbleRangeIterator` visits each distinct `child_index` at most once, so we
+                // can inspect the existing child slot before updating it in place without cloning.
+                let mut children: Children = internal_node.into();
 
                 // Traverse all the path touched by `kvs` from this internal node.
                 for (left, right) in NibbleRangeIterator::new(kvs, depth) {
@@ -150,50 +178,54 @@ where
                     // each child index
                     let child_index = kvs[left].0 .0.get_nibble(depth);
 
-                    let (new_child_node_key, new_child_node) =
-                        match internal_node.child(child_index) {
-                            Some(child) => {
-                                let child_node_key =
-                                    node_key.gen_child_node_key(child.version, child_index);
-                                self.batch_insert_at(
-                                    child_node_key,
-                                    version,
-                                    &kvs[left..=right],
-                                    depth + 1,
-                                    hash_cache,
-                                    tree_cache,
-                                )?
-                            }
-                            None => {
-                                let new_child_node_key =
-                                    node_key.gen_child_node_key(version, child_index);
-                                self.batch_create_subtree(
-                                    new_child_node_key,
-                                    version,
-                                    &kvs[left..=right],
-                                    depth + 1,
-                                    hash_cache,
-                                    tree_cache,
-                                )?
-                            }
-                        };
+                    let existing_version = children.get(child_index).as_ref().map(|c| c.version);
+                    let (_new_child_node_key, child_hash, child_node_type) = match existing_version
+                    {
+                        Some(child_version) => {
+                            let child_node_key =
+                                node_key.gen_child_node_key(child_version, child_index);
+                            self.batch_insert_at(
+                                child_node_key,
+                                version,
+                                &kvs[left..=right],
+                                depth + 1,
+                                hash_cache,
+                                tree_cache,
+                                false,
+                            )?
+                        }
+                        None => {
+                            let new_child_node_key =
+                                node_key.gen_child_node_key(version, child_index);
+                            self.batch_create_subtree(
+                                new_child_node_key,
+                                version,
+                                &kvs[left..=right],
+                                depth + 1,
+                                hash_cache,
+                                tree_cache,
+                            )?
+                        }
+                    };
 
                     children.insert(
                         child_index,
-                        Child::new(
-                            Self::get_hash(&new_child_node_key, &new_child_node, hash_cache),
-                            version,
-                            new_child_node.node_type(),
-                        ),
+                        Child::new(child_hash, version, child_node_type),
                     );
                 }
                 let new_internal_node = InternalNode::new(children);
-
                 node_key.set_version(version);
+                let new_node: Node = new_internal_node.into();
+                let node_hash = if node_key.nibble_path().is_empty() {
+                    [0u8; 32]
+                } else {
+                    Self::get_hash(&node_key, &new_node, hash_cache)
+                };
+                let node_type = new_node.node_type();
 
                 // Cache this new internal node.
-                tree_cache.put_node(node_key.clone(), new_internal_node.clone().into())?;
-                (node_key, new_internal_node.into())
+                tree_cache.put_node(node_key.clone(), new_node)?;
+                (node_key, node_hash, node_type)
             }
             Node::Leaf(leaf_node) => {
                 // We are on a leaf node but trying to insert another node, so we may diverge.
@@ -213,7 +245,7 @@ where
                     );
                 }
 
-                if node_key.version() == version {
+                if node_key.version() == version && node_already_exists {
                     tree_cache.delete_node(&node_key, false /* is_leaf */);
                 }
                 self.batch_create_subtree(
@@ -238,13 +270,18 @@ where
         depth: usize,
         hash_cache: &Option<&HashMap<NibblePath, [u8; 32]>>,
         tree_cache: &mut TreeCache<R>,
-    ) -> Result<(NodeKey, Node)> {
+    ) -> Result<(NodeKey, [u8; 32], NodeType)> {
         let existing_leaf_key = existing_leaf_node.key_hash();
 
         if kvs.len() == 1 && kvs[0].0 == existing_leaf_key {
             let new_leaf_node = Node::Leaf(LeafNode::new(existing_leaf_key, kvs[0].1));
-            tree_cache.put_node(node_key.clone(), new_leaf_node.clone())?;
-            Ok((node_key, new_leaf_node))
+            let node_hash = if node_key.nibble_path().is_empty() {
+                [0u8; 32]
+            } else {
+                Self::get_hash(&node_key, &new_leaf_node, hash_cache)
+            };
+            tree_cache.put_node(node_key.clone(), new_leaf_node)?;
+            Ok((node_key, node_hash, NodeType::Leaf))
         } else {
             let existing_leaf_bucket = existing_leaf_key.0.get_nibble(depth);
             let mut isolated_existing_leaf = true;
@@ -252,34 +289,31 @@ where
             for (left, right) in NibbleRangeIterator::new(kvs, depth) {
                 let child_index = kvs[left].0 .0.get_nibble(depth);
                 let child_node_key = node_key.gen_child_node_key(version, child_index);
-                let (new_child_node_key, new_child_node) = if existing_leaf_bucket == child_index {
-                    isolated_existing_leaf = false;
-                    self.batch_create_subtree_with_existing_leaf(
-                        child_node_key,
-                        version,
-                        existing_leaf_node.clone(),
-                        &kvs[left..=right],
-                        depth + 1,
-                        hash_cache,
-                        tree_cache,
-                    )?
-                } else {
-                    self.batch_create_subtree(
-                        child_node_key,
-                        version,
-                        &kvs[left..=right],
-                        depth + 1,
-                        hash_cache,
-                        tree_cache,
-                    )?
-                };
+                let (_new_child_node_key, child_hash, child_node_type) =
+                    if existing_leaf_bucket == child_index {
+                        isolated_existing_leaf = false;
+                        self.batch_create_subtree_with_existing_leaf(
+                            child_node_key,
+                            version,
+                            existing_leaf_node.clone(),
+                            &kvs[left..=right],
+                            depth + 1,
+                            hash_cache,
+                            tree_cache,
+                        )?
+                    } else {
+                        self.batch_create_subtree(
+                            child_node_key,
+                            version,
+                            &kvs[left..=right],
+                            depth + 1,
+                            hash_cache,
+                            tree_cache,
+                        )?
+                    };
                 children.insert(
                     child_index,
-                    Child::new(
-                        Self::get_hash(&new_child_node_key, &new_child_node, hash_cache),
-                        version,
-                        new_child_node.node_type(),
-                    ),
+                    Child::new(child_hash, version, child_node_type),
                 );
             }
             if isolated_existing_leaf {
@@ -294,9 +328,16 @@ where
             }
 
             let new_internal_node = InternalNode::new(children);
+            let new_node: Node = new_internal_node.into();
+            let node_hash = if node_key.nibble_path().is_empty() {
+                [0u8; 32]
+            } else {
+                Self::get_hash(&node_key, &new_node, hash_cache)
+            };
+            let node_type = new_node.node_type();
 
-            tree_cache.put_node(node_key.clone(), new_internal_node.clone().into())?;
-            Ok((node_key, new_internal_node.into()))
+            tree_cache.put_node(node_key.clone(), new_node)?;
+            Ok((node_key, node_hash, node_type))
         }
     }
 
@@ -308,37 +349,46 @@ where
         depth: usize,
         hash_cache: &Option<&HashMap<NibblePath, [u8; 32]>>,
         tree_cache: &mut TreeCache<R>,
-    ) -> Result<(NodeKey, Node)> {
+    ) -> Result<(NodeKey, [u8; 32], NodeType)> {
         if kvs.len() == 1 {
             let new_leaf_node = Node::Leaf(LeafNode::new(kvs[0].0, kvs[0].1));
-            tree_cache.put_node(node_key.clone(), new_leaf_node.clone())?;
-            Ok((node_key, new_leaf_node))
+            let node_hash = if node_key.nibble_path().is_empty() {
+                [0u8; 32]
+            } else {
+                Self::get_hash(&node_key, &new_leaf_node, hash_cache)
+            };
+            tree_cache.put_node(node_key.clone(), new_leaf_node)?;
+            Ok((node_key, node_hash, NodeType::Leaf))
         } else {
             let mut children = Children::new();
             for (left, right) in NibbleRangeIterator::new(kvs, depth) {
                 let child_index = kvs[left].0 .0.get_nibble(depth);
                 let child_node_key = node_key.gen_child_node_key(version, child_index);
-                let (new_child_node_key, new_child_node) = self.batch_create_subtree(
-                    child_node_key,
-                    version,
-                    &kvs[left..=right],
-                    depth + 1,
-                    hash_cache,
-                    tree_cache,
-                )?;
+                let (_new_child_node_key, child_hash, child_node_type) = self
+                    .batch_create_subtree(
+                        child_node_key,
+                        version,
+                        &kvs[left..=right],
+                        depth + 1,
+                        hash_cache,
+                        tree_cache,
+                    )?;
                 children.insert(
                     child_index,
-                    Child::new(
-                        Self::get_hash(&new_child_node_key, &new_child_node, hash_cache),
-                        version,
-                        new_child_node.node_type(),
-                    ),
+                    Child::new(child_hash, version, child_node_type),
                 );
             }
             let new_internal_node = InternalNode::new(children);
+            let new_node: Node = new_internal_node.into();
+            let node_hash = if node_key.nibble_path().is_empty() {
+                [0u8; 32]
+            } else {
+                Self::get_hash(&node_key, &new_node, hash_cache)
+            };
+            let node_type = new_node.node_type();
 
-            tree_cache.put_node(node_key.clone(), new_internal_node.clone().into())?;
-            Ok((node_key, new_internal_node.into()))
+            tree_cache.put_node(node_key.clone(), new_node)?;
+            Ok((node_key, node_hash, node_type))
         }
     }
 
@@ -429,17 +479,111 @@ where
         let mut tree_cache = TreeCache::new(self.reader, first_version)?;
         for (idx, value_set) in value_sets.into_iter().enumerate() {
             let version = first_version + idx as u64;
-            for (i, (key, value)) in value_set.into_iter().enumerate() {
-                let action = if value.is_some() { "insert" } else { "delete" };
-                let value_hash = value.as_ref().map(|v| ValueHash::with::<H>(v));
-                tree_cache.put_value(version, key, value);
-                self.put(key, value_hash, version, &mut tree_cache, false)
-                    .with_context(|| {
-                        format!(
-                            "failed to {} key {} for version {}, key = {:?}",
-                            action, i, version, key
-                        )
-                    })?;
+            let mut iter = value_set.into_iter();
+            if let Some((first_key, first_val)) = iter.next() {
+                if let Some((second_key, second_val)) = iter.next() {
+                    match (first_val, second_val) {
+                        (Some(v0), Some(v1)) => {
+                            let (lower, _) = iter.size_hint();
+                            let mut inserts = Vec::with_capacity(lower.saturating_add(2));
+                            inserts.push((first_key, v0));
+                            inserts.push((second_key, v1));
+                            let mut first_delete: Option<(KeyHash, Option<OwnedValue>)> = None;
+                            for (key, value) in iter.by_ref() {
+                                if let Some(v) = value {
+                                    inserts.push((key, v));
+                                } else {
+                                    first_delete = Some((key, None));
+                                    break;
+                                }
+                            }
+
+                            if let Some((del_key, del_val)) = first_delete {
+                                // Block contains a deletion: replay buffered inserts and the rest of
+                                // the iterator sequentially so coalescing and stale-node ordering stay
+                                // identical to sequential `put`.
+                                let mut i = 0usize;
+                                for (key, value) in inserts {
+                                    let value_hash = Some(ValueHash::with::<H>(&value));
+                                    tree_cache.put_value(version, key, Some(value));
+                                    self.put(key, value_hash, version, &mut tree_cache, false)
+                                        .with_context(|| {
+                                            format!(
+                                                "failed to insert key {} for version {}, key = {:?}",
+                                                i, version, key
+                                            )
+                                        })?;
+                                    i += 1;
+                                }
+                                for (key, value) in core::iter::once((del_key, del_val)).chain(iter)
+                                {
+                                    let action = if value.is_some() { "insert" } else { "delete" };
+                                    let value_hash =
+                                        value.as_ref().map(|v| ValueHash::with::<H>(v));
+                                    tree_cache.put_value(version, key, value);
+                                    self.put(key, value_hash, version, &mut tree_cache, false)
+                                        .with_context(|| {
+                                            format!(
+                                                "failed to {} key {} for version {}, key = {:?}",
+                                                action, i, version, key
+                                            )
+                                        })?;
+                                    i += 1;
+                                }
+                            } else {
+                                // All operations in this version are insertions/updates: apply them in
+                                // one recursive batch pass so shared upper internal nodes are allocated
+                                // and hashed once instead of once per key.
+                                let deduped_and_sorted_kvs =
+                                    Self::prepare_sorted_inserts(inserts, version, &mut tree_cache);
+                                let root_node_key = tree_cache.get_root_node_key().clone();
+                                let (new_root_node_key, _, _) = self.batch_insert_at(
+                                    root_node_key,
+                                    version,
+                                    deduped_and_sorted_kvs.as_slice(),
+                                    0,
+                                    &None,
+                                    &mut tree_cache,
+                                    true,
+                                )?;
+                                tree_cache.set_root_node_key(new_root_node_key);
+                            }
+                        }
+                        (first_val, second_val) => {
+                            for (i, (key, value)) in core::iter::once((first_key, first_val))
+                                .chain(core::iter::once((second_key, second_val)))
+                                .chain(iter)
+                                .enumerate()
+                            {
+                                let action = if value.is_some() { "insert" } else { "delete" };
+                                let value_hash = value.as_ref().map(|v| ValueHash::with::<H>(v));
+                                tree_cache.put_value(version, key, value);
+                                self.put(key, value_hash, version, &mut tree_cache, false)
+                                    .with_context(|| {
+                                        format!(
+                                            "failed to {} key {} for version {}, key = {:?}",
+                                            action, i, version, key
+                                        )
+                                    })?;
+                            }
+                        }
+                    }
+                } else {
+                    let action = if first_val.is_some() {
+                        "insert"
+                    } else {
+                        "delete"
+                    };
+                    let value_hash = first_val.as_ref().map(|v| ValueHash::with::<H>(v));
+                    tree_cache.put_value(version, first_key, first_val);
+                    self.put(first_key, value_hash, version, &mut tree_cache, false)
+                        .with_context(|| {
+                            format!(
+                                "failed to {} key 0 for version {}, key = {:?}",
+                                action, version, first_key
+                            )
+                        })?;
+                }
             }
 
             // Freezes the current cache to make all contents in the current cache immutable.
@@ -548,6 +692,7 @@ where
         let (put_result, merkle_proof) = self.insert_at(
             root_node_key,
             version,
+            key,
             &mut nibble_iter,
             value,
             tree_cache,
@@ -556,7 +701,7 @@ where
 
         // Start insertion from the root node.
         match put_result {
-            PutResult::Updated((new_root_node_key, _)) => {
+            PutResult::Updated((new_root_node_key, _, _)) => {
                 tree_cache.set_root_node_key(new_root_node_key);
             }
             PutResult::NotChanged => {
@@ -577,15 +722,20 @@ where
     /// [`NodeKey`](node_type/struct.NodeKey.html). Returns the newly inserted node.
     /// It is safe to use recursion here because the max depth is limited by the key length which
     /// for this tree is the length of the hash of account addresses.
+    #[allow(clippy::too_many_arguments)]
     fn insert_at(
         &self,
         root_node_key: NodeKey,
         version: Version,
+        key: KeyHash,
         nibble_iter: &mut NibbleIterator,
         value: Option<ValueHash>,
         tree_cache: &mut TreeCache<R>,
         with_proof: bool,
-    ) -> Result<(PutResult<(NodeKey, Node)>, Option<SparseMerkleProof<H>>)> {
+    ) -> Result<(
+        PutResult<(NodeKey, [u8; 32], NodeType)>,
+        Option<SparseMerkleProof<H>>,
+    )> {
         // Because deletions could cause the root node not to exist, we try to get the root node,
         // and if it doesn't exist, we synthesize a `Null` node, noting that it hasn't yet been
         // committed anywhere (we need to track this because the tree cache will panic if we try to
@@ -600,6 +750,7 @@ where
                 root_node_key,
                 internal_node,
                 version,
+                key,
                 nibble_iter,
                 value,
                 tree_cache,
@@ -609,6 +760,7 @@ where
                 root_node_key,
                 leaf_node,
                 version,
+                key,
                 nibble_iter,
                 value,
                 tree_cache,
@@ -633,16 +785,13 @@ where
                 }
                 if let Some(value) = value {
                     // If we're inserting into the null root node, we should change it to be a leaf node
-                    let (new_root_node_key, new_root_node) = Self::create_leaf_node(
+                    let updated = Self::create_leaf_node(
                         NodeKey::new_empty_path(version),
-                        nibble_iter,
+                        key,
                         value,
                         tree_cache,
                     )?;
-                    Ok((
-                        PutResult::Updated((new_root_node_key, new_root_node)),
-                        merkle_proof_null,
-                    ))
+                    Ok((PutResult::Updated(updated), merkle_proof_null))
                 } else {
                     // If we're deleting from the null root node, nothing needs to change
                     Ok((PutResult::NotChanged, merkle_proof_null))
@@ -654,16 +803,21 @@ where
     /// Helper function for recursive insertion into the subtree that starts from the current
     /// `internal_node`. Returns the newly inserted node with its
     /// [`NodeKey`](node_type/struct.NodeKey.html).
+    #[allow(clippy::too_many_arguments)]
     fn insert_at_internal_node(
         &self,
         mut node_key: NodeKey,
         internal_node: InternalNode,
         version: Version,
+        key: KeyHash,
         nibble_iter: &mut NibbleIterator,
         value: Option<ValueHash>,
         tree_cache: &mut TreeCache<R>,
         with_proof: bool,
-    ) -> Result<(PutResult<(NodeKey, Node)>, Option<SparseMerkleProof<H>>)> {
+    ) -> Result<(
+        PutResult<(NodeKey, [u8; 32], NodeType)>,
+        Option<SparseMerkleProof<H>>,
+    )> {
         // Find the next node to visit following the next nibble as index.
         let child_index = nibble_iter.next().expect("Ran out of nibbles");
 
@@ -688,6 +842,7 @@ where
                 let (update_result, proof_opt) = self.insert_at(
                     child_node_key,
                     version,
+                    key,
                     nibble_iter,
                     value,
                     tree_cache,
@@ -741,7 +896,7 @@ where
                     (
                         PutResult::Updated(Self::create_leaf_node(
                             new_child_node_key,
-                            nibble_iter,
+                            key,
                             value,
                             tree_cache,
                         )?),
@@ -774,11 +929,11 @@ where
                     },
                 ));
             }
-            PutResult::Updated((_, new_node)) => {
+            PutResult::Updated((_, child_hash, child_node_type)) => {
                 // update child
                 children.insert(
                     child_index,
-                    Child::new(new_node.hash::<H>(), version, new_node.node_type()),
+                    Child::new(child_hash, version, child_node_type),
                 );
             }
             PutResult::Removed => {
@@ -800,18 +955,33 @@ where
                 tree_cache.delete_node(&child_key, true /* is_leaf */);
 
                 node_key.set_version(version);
-                tree_cache.put_node(node_key.clone(), child_node.clone())?;
-                Ok((PutResult::Updated((node_key, child_node)), merkle_proof))
+                let child_hash = if node_key.nibble_path().is_empty() {
+                    [0u8; 32]
+                } else {
+                    child_node.hash::<H>()
+                };
+                let child_node_type = child_node.node_type();
+                tree_cache.put_node(node_key.clone(), child_node)?;
+                Ok((
+                    PutResult::Updated((node_key, child_hash, child_node_type)),
+                    merkle_proof,
+                ))
             } else {
                 drop(it);
                 let new_internal_node: InternalNode = InternalNode::new(children);
+                let node_hash = if node_key.nibble_path().is_empty() {
+                    [0u8; 32]
+                } else {
+                    new_internal_node.hash::<H>()
+                };
+                let node_type = new_internal_node.node_type();
 
                 node_key.set_version(version);
 
                 // Cache this new internal node.
-                tree_cache.put_node(node_key.clone(), new_internal_node.clone().into())?;
+                tree_cache.put_node(node_key.clone(), new_internal_node.into())?;
                 Ok((
-                    PutResult::Updated((node_key, new_internal_node.into())),
+                    PutResult::Updated((node_key, node_hash, node_type)),
                     merkle_proof,
                 ))
             }
@@ -824,6 +994,7 @@ where
     /// Helper function for recursive insertion into the subtree that starts from the
     /// `existing_leaf_node`. Returns the newly inserted node with its
     /// [`NodeKey`](node_type/struct.NodeKey.html).
+    #[allow(clippy::too_many_arguments)]
     fn insert_at_leaf_node(
         &self,
         /* the root of the subtree we are inserting into */
@@ -831,12 +1002,16 @@ where
         /* the leaf node that we are inserting at */
         existing_leaf_node: LeafNode,
         version: Version,
+        key: KeyHash,
         /* the nibble iterator of the key hash we are inserting */
         nibble_iter: &mut NibbleIterator,
         value_hash: Option<ValueHash>,
         tree_cache: &mut TreeCache<R>,
         with_proof: bool,
-    ) -> Result<(PutResult<(NodeKey, Node)>, Option<SparseMerkleProof<H>>)> {
+    ) -> Result<(
+        PutResult<(NodeKey, [u8; 32], NodeType)>,
+        Option<SparseMerkleProof<H>>,
+    )> {
         // We are inserting a new key that shares a common prefix with the existing leaf node.
         // This check is to make sure that the visited nibble path of the inserted key is a
         // subpath of the existing leaf node's nibble path.
@@ -882,10 +1057,7 @@ where
                 // Create the new leaf node with the same address but new blob content.
                 return Ok((
                     PutResult::Updated(Self::create_leaf_node(
-                        node_key,
-                        nibble_iter,
-                        value_hash,
-                        tree_cache,
+                        node_key, key, value_hash, tree_cache,
                     )?),
                     merkle_proof,
                 ));
@@ -923,43 +1095,46 @@ where
                 existing_leaf_node.clone().into(),
             )?;
 
-            let (_, new_leaf_node) = Self::create_leaf_node(
+            let (_, new_leaf_hash, _) = Self::create_leaf_node(
                 node_key.gen_child_node_key(version, new_leaf_index),
-                nibble_iter,
+                key,
                 value,
                 tree_cache,
             )?;
             children.insert(
                 new_leaf_index,
-                Child::new(new_leaf_node.hash::<H>(), version, NodeType::Leaf),
+                Child::new(new_leaf_hash, version, NodeType::Leaf),
             );
 
             let internal_node = InternalNode::new(children);
-            let mut next_internal_node = internal_node.clone();
+            let mut next_hash = if common_nibbles == 0 && node_key.nibble_path().is_empty() {
+                [0u8; 32]
+            } else {
+                internal_node.hash::<H>()
+            };
+            let mut next_node_type = internal_node.node_type();
             tree_cache.put_node(node_key.clone(), internal_node.into())?;
 
-            for _i in 0..common_nibbles {
+            for i in 0..common_nibbles {
                 // Pop a nibble from the end of path.
                 let nibble = common_nibble_path
                     .pop()
                     .expect("Common nibble_path below internal node ran out of nibble");
                 node_key = NodeKey::new(version, common_nibble_path.clone());
                 let mut children = Children::new();
-                children.insert(
-                    nibble,
-                    Child::new(
-                        next_internal_node.hash::<H>(),
-                        version,
-                        next_internal_node.node_type(),
-                    ),
-                );
+                children.insert(nibble, Child::new(next_hash, version, next_node_type));
                 let internal_node = InternalNode::new(children);
-                next_internal_node = internal_node.clone();
+                next_hash = if i + 1 == common_nibbles && node_key.nibble_path().is_empty() {
+                    [0u8; 32]
+                } else {
+                    internal_node.hash::<H>()
+                };
+                next_node_type = internal_node.node_type();
                 tree_cache.put_node(node_key.clone(), internal_node.into())?;
             }
 
             Ok((
-                PutResult::Updated((node_key, next_internal_node.into())),
+                PutResult::Updated((node_key, next_hash, next_node_type)),
                 if with_proof {
                     Some(SparseMerkleProof::new(
                         Some(existing_leaf_node.into()),
@@ -982,28 +1157,23 @@ where
         }
     }
 
-    /// Helper function for creating leaf nodes. Returns the newly created leaf node.
+    /// Helper function for creating leaf nodes. Returns the newly created leaf node's key, hash,
+    /// and node type.
     fn create_leaf_node(
         node_key: NodeKey,
-        nibble_iter: &NibbleIterator,
+        key: KeyHash,
         value_hash: ValueHash,
         tree_cache: &mut TreeCache<R>,
-    ) -> Result<(NodeKey, Node)> {
-        // Get the underlying bytes of nibble_iter which must be a key, i.e., hashed account address
-        // with `HashValue::LENGTH` bytes.
-        let new_leaf_node = Node::new_leaf(
-            KeyHash(
-                nibble_iter
-                    .get_nibble_path()
-                    .bytes()
-                    .try_into()
-                    .expect("LeafNode must have full nibble path."),
-            ),
-            value_hash,
-        );
+    ) -> Result<(NodeKey, [u8; 32], NodeType)> {
+        let new_leaf_node = Node::new_leaf(key, value_hash);
+        let node_hash = if node_key.nibble_path().is_empty() {
+            [0u8; 32]
+        } else {
+            new_leaf_node.hash::<H>()
+        };
 
-        tree_cache.put_node(node_key.clone(), new_leaf_node.clone())?;
-        Ok((node_key, new_leaf_node))
+        tree_cache.put_node(node_key.clone(), new_leaf_node)?;
+        Ok((node_key, node_hash, NodeType::Leaf))
     }
 
     /// Returns the value (if applicable) and the corresponding merkle proof.

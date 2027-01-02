@@ -57,6 +57,7 @@ macro_rules! impl_jellyfish_tests_for_hasher {
             instantiate_test_for_hasher!(test_1000_versions, $hasher);
             instantiate_test_for_hasher!(test_delete_then_get_in_one, $hasher);
             instantiate_test_for_hasher!(test_two_gets_then_delete, $hasher);
+            instantiate_test_for_hasher!(test_put_value_set_batch_parity, $hasher);
 
 
             proptest! {
@@ -783,6 +784,101 @@ fn test_two_gets_then_delete<H: SimpleHasher>() {
         .put_value_set(vec![(key1, None)], 0 /* version */)
         .unwrap();
     db.write_tree_update_batch(batch).unwrap();
+}
+
+fn test_put_value_set_batch_parity<H: SimpleHasher>() {
+    // 1. Insert-only multi-key batch with duplicates (last-write-wins) matches batch_put_value_sets.
+    let db_a = MockTreeStore::default();
+    let tree_a = JellyfishMerkleTree::<_, H>::new(&db_a);
+    let db_b = MockTreeStore::default();
+    let tree_b = JellyfishMerkleTree::<_, H>::new(&db_b);
+
+    let mut init = Vec::new();
+    for i in 0u8..32 {
+        let mut raw = [0u8; 32];
+        raw[0] = i.wrapping_mul(7);
+        raw[1] = i;
+        init.push((KeyHash(raw), Some(vec![i; 8])));
+    }
+    let (r0_a, b0_a) = tree_a.put_value_set(init.clone(), 0).unwrap();
+    let (r0_b, b0_b) = tree_b
+        .batch_put_value_sets(
+            vec![init.iter().map(|(k, v)| (*k, v.clone().unwrap())).collect()],
+            None,
+            0,
+        )
+        .unwrap();
+    assert_eq!(r0_a, r0_b[0]);
+    assert_eq!(b0_a, b0_b);
+    db_a.write_tree_update_batch(b0_a).unwrap();
+    db_b.write_tree_update_batch(b0_b).unwrap();
+
+    // 2. Duplicate keys + updates + new inserts in one put_value_set call.
+    let mut dup_batch = Vec::new();
+    let k_dup = init[3].0;
+    dup_batch.push((k_dup, Some(vec![1u8; 8])));
+    dup_batch.push((KeyHash([0xab; 32]), Some(vec![2u8; 8])));
+    dup_batch.push((k_dup, Some(vec![9u8; 8])));
+    let (r1_a, b1_a) = tree_a.put_value_set(dup_batch.clone(), 1).unwrap();
+    let (r1_b, b1_b) = tree_b
+        .batch_put_value_sets(
+            vec![dup_batch
+                .iter()
+                .map(|(k, v)| (*k, v.clone().unwrap()))
+                .collect()],
+            None,
+            1,
+        )
+        .unwrap();
+    assert_eq!(r1_a, r1_b[0]);
+    assert_eq!(b1_a, b1_b);
+    db_a.write_tree_update_batch(b1_a).unwrap();
+    assert_eq!(tree_a.get(k_dup, 1).unwrap().unwrap(), vec![9u8; 8]);
+
+    // 3. Mixed insert+delete where deletion appears after >= 2 inserts (exercises replay path).
+    let mixed = vec![
+        (KeyHash([0x11; 32]), Some(vec![10u8; 4])),
+        (KeyHash([0x22; 32]), Some(vec![20u8; 4])),
+        (k_dup, None),
+        (KeyHash([0x33; 32]), Some(vec![30u8; 4])),
+    ];
+    let (r2, b2) = tree_a.put_value_set(mixed, 2).unwrap();
+    db_a.write_tree_update_batch(b2).unwrap();
+    assert_eq!(tree_a.get(k_dup, 2).unwrap(), None);
+    assert_eq!(
+        tree_a.get(KeyHash([0x11; 32]), 2).unwrap().unwrap(),
+        vec![10u8; 4]
+    );
+    assert_eq!(
+        tree_a.get(KeyHash([0x33; 32]), 2).unwrap().unwrap(),
+        vec![30u8; 4]
+    );
+    assert_eq!(tree_a.get_root_hash(2).unwrap(), r2);
+
+    // 4. Delete all keys to reach a null root, then insert multiple keys at the next version.
+    let db_c = MockTreeStore::default();
+    let tree_c = JellyfishMerkleTree::<_, H>::new(&db_c);
+    let (_, bc0) = tree_c
+        .put_value_set(vec![(KeyHash([1u8; 32]), Some(vec![1]))], 0)
+        .unwrap();
+    db_c.write_tree_update_batch(bc0).unwrap();
+    let (_, bc1) = tree_c
+        .put_value_set(vec![(KeyHash([1u8; 32]), None)], 1)
+        .unwrap();
+    db_c.write_tree_update_batch(bc1).unwrap();
+    let (rc2, bc2) = tree_c
+        .put_value_set(
+            vec![
+                (KeyHash([2u8; 32]), Some(vec![2])),
+                (KeyHash([3u8; 32]), Some(vec![3])),
+            ],
+            2,
+        )
+        .unwrap();
+    db_c.write_tree_update_batch(bc2).unwrap();
+    assert_eq!(tree_c.get_root_hash(2).unwrap(), rc2);
+    assert_eq!(tree_c.get(KeyHash([2u8; 32]), 2).unwrap().unwrap(), vec![2]);
+    assert_eq!(tree_c.get(KeyHash([3u8; 32]), 2).unwrap().unwrap(), vec![3]);
 }
 
 // Implement the test suite for sha256

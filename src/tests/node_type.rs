@@ -1080,8 +1080,59 @@ impl NaiveInternalNode {
     }
 }
 
+#[test]
+fn test_internal_node_hash_single_internal_and_two_leaf_exhaustive() {
+    let sample_hash = |idx: u8, salt: u8| -> [u8; 32] {
+        let mut h = [0u8; 32];
+        h[0] = idx;
+        h[1] = salt;
+        h[31] = idx ^ salt.wrapping_mul(37);
+        h
+    };
+
+    // Exhaustive check over all 16 positions for a single Internal child.
+    for idx in 0..16u8 {
+        let mut children = Children::new();
+        children.insert(
+            Nibble::from(idx),
+            Child::new(sample_hash(idx, 1), 0, NodeType::Internal { leaf_count: 2 }),
+        );
+        let node = InternalNode::new(children);
+        let expected = NaiveInternalNode::from_clever_node(&node).root.hash();
+        assert_eq!(node.hash::<Sha256>(), expected, "single internal at {idx}");
+    }
+
+    // Exhaustive check over all 120 (i0 < i1) pairs of two Leaf children.
+    for i0 in 0..16u8 {
+        for i1 in (i0 + 1)..16u8 {
+            let mut children = Children::new();
+            children.insert(
+                Nibble::from(i0),
+                Child::new(sample_hash(i0, 2), 0, NodeType::Leaf),
+            );
+            children.insert(
+                Nibble::from(i1),
+                Child::new(sample_hash(i1, 3), 0, NodeType::Leaf),
+            );
+            let node = InternalNode::new(children);
+            let expected = NaiveInternalNode::from_clever_node(&node).root.hash();
+            assert_eq!(
+                node.hash::<Sha256>(),
+                expected,
+                "two leaves at ({i0}, {i1})"
+            );
+        }
+    }
+}
+
 // This test needs to be fixed to account for the changes in [`get_only_child_with_siblings`]. No easy fix for that one
 proptest! {
+    #[test]
+    fn proptest_internal_node_hash_matches_naive(node in any::<InternalNode>()) {
+        let expected = NaiveInternalNode::from_clever_node(&node).root.hash();
+        prop_assert_eq!(node.hash::<Sha256>(), expected);
+    }
+
     #[test]
     #[allow(clippy::unnecessary_operation)]
     // This test needs to be fixed so that it doesn't panic anymore

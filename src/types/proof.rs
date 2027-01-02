@@ -74,11 +74,19 @@ impl SparseMerkleInternalNode {
     }
 
     pub fn hash<H: SimpleHasher>(&self) -> [u8; 32] {
+        Self::hash_children::<H>(&self.left_child, &self.right_child)
+    }
+
+    #[inline]
+    pub(crate) fn hash_children<H: SimpleHasher>(
+        left_child: &[u8; 32],
+        right_child: &[u8; 32],
+    ) -> [u8; 32] {
         let mut hasher = H::new();
         // chop a vowel to fit in 16 bytes
         hasher.update(INTERNAL_DOMAIN_SEPARATOR);
-        hasher.update(&self.left_child);
-        hasher.update(&self.right_child);
+        hasher.update(left_child);
+        hasher.update(right_child);
         hasher.finalize()
     }
 }

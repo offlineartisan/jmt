@@ -245,3 +245,39 @@ proptest! {
         prop_assert_eq!(remaining_bit_iter.collect::<Vec<bool>>(), bit_iter.collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn test_get_nibble_path_prefix_odd_and_even() {
+    let bytes = vec![0xab, 0xcd, 0xef];
+    let np = NibblePath::new(bytes);
+
+    let mut it = np.nibbles();
+    // 0 visited nibbles
+    assert_eq!(
+        it.visited_nibbles().get_nibble_path(),
+        NibblePath::new(vec![])
+    );
+    // 1 visited nibble (odd: low nibble must be masked to 0)
+    it.next();
+    assert_eq!(
+        it.visited_nibbles().get_nibble_path(),
+        NibblePath::new_odd(vec![0xa0])
+    );
+    // 2 visited nibbles (even)
+    it.next();
+    assert_eq!(
+        it.visited_nibbles().get_nibble_path(),
+        NibblePath::new(vec![0xab])
+    );
+    // 3 visited nibbles (odd)
+    it.next();
+    assert_eq!(
+        it.visited_nibbles().get_nibble_path(),
+        NibblePath::new_odd(vec![0xab, 0xc0])
+    );
+    // Non-zero start (remaining nibbles: d, e, f)
+    assert_eq!(
+        it.remaining_nibbles().get_nibble_path(),
+        NibblePath::new_odd(vec![0xde, 0xf0])
+    );
+}
